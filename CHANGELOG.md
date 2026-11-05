@@ -6,6 +6,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [1.0.25] - 2026-11-05
+
 ### Added
 
 - Image editing with preset drawing colors and line widths, cropping, rotation, mirroring, undo and redo, and automatic saving; the original image remains available to restore after restarting the app.
