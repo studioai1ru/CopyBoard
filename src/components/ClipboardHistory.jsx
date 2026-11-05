@@ -24,6 +24,7 @@ const ClipboardHistory = ({
   onDelete,
   onCopy,
   onEdit,
+  onSaveImage,
   onAddFavorite,
   favoriteContents,
   viewMode,
@@ -128,6 +129,7 @@ const ClipboardHistory = ({
                 onDelete={onDelete}
                 onCopy={onCopy}
                 onEdit={onEdit}
+                onSaveImage={onSaveImage}
                 onAddFavorite={onAddFavorite}
                 isFavorite={favoriteContents?.has(favoriteContentKey(item.content))}
                 viewMode={viewMode}

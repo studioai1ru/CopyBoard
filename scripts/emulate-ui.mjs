@@ -248,6 +248,15 @@ const mockSource = String.raw`
           state.history = copy(args.items || []);
           queueMicrotask(() => emit('copyboard:history.changed', null));
           return true;
+        case 'history_update_image': {
+          if (state.failImageSave) throw new Error('Simulated disk failure');
+          const item = state.history.find((row) => row.id === args.id);
+          if (!item) throw new Error('Image was not found');
+          item.originalContent ||= item.content;
+          item.content = args.content;
+          item.preview = '';
+          return copy(item);
+        }
         case 'history_clear':
           state.history = [];
           queueMicrotask(() => emit('copyboard:history.changed', null));
@@ -920,6 +929,221 @@ async function drawerScenario(cdp, baseUrl, artifactDir) {
   };
 }
 
+async function modalDismissalScenario(cdp, baseUrl) {
+  await setViewport(cdp, 1040, 780);
+  await navigate(cdp, baseUrl, '.app');
+  await waitFor(() => cdp.evaluate('document.querySelector(".boot-spinner") === null'), 'history load');
+
+  const move = (point, buttons = 0) => cdp.send('Input.dispatchMouseEvent', {
+    type: 'mouseMoved', ...point, buttons, button: buttons ? 'left' : 'none',
+  });
+  const press = (point) => cdp.send('Input.dispatchMouseEvent', {
+    type: 'mousePressed', ...point, button: 'left', buttons: 1, clickCount: 1,
+  });
+  const release = (point) => cdp.send('Input.dispatchMouseEvent', {
+    type: 'mouseReleased', ...point, button: 'left', buttons: 0, clickCount: 1,
+  });
+
+  async function checkDialog(root, content, checkSelection = false) {
+    await waitFor(() => cdp.evaluate(`Boolean(document.querySelector('${root}'))`), root);
+    const inside = await cdp.evaluate(`(() => {
+      const rect = document.querySelector('${content}').getBoundingClientRect();
+      return { x: rect.left + Math.min(80, rect.width / 2), y: rect.top + Math.min(24, rect.height / 2) };
+    })()`);
+    const outside = { x: 4, y: 100 };
+    await move(inside);
+    await press(inside);
+    await move({ x: inside.x + 60, y: inside.y }, 1);
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    await move(outside, 1);
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    await release(outside);
+    assert(await cdp.evaluate(`Boolean(document.querySelector('${root}'))`),
+      `${root} closed after dragging from inside to outside`);
+    if (checkSelection) {
+      const selection = await cdp.evaluate(`(() => {
+        const field = document.querySelector('${content}');
+        return { start: field.selectionStart, end: field.selectionEnd, value: field.value };
+      })()`);
+      assert(selection.end > selection.start,
+        `${root} did not preserve text selection: ${JSON.stringify(selection)}`);
+    }
+
+    // The reverse drag must also stay open; only a complete backdrop click closes.
+    await move(outside);
+    await press(outside);
+    await move(inside, 1);
+    await release(inside);
+    assert(await cdp.evaluate(`Boolean(document.querySelector('${root}'))`),
+      `${root} closed after dragging from outside to inside`);
+    await move(outside);
+    await press(outside);
+    await release(outside);
+    await waitFor(() => cdp.evaluate(`!document.querySelector('${root}')`), `${root} backdrop dismissal`);
+    return {
+      dragOutStaysOpen: true,
+      dragInStaysOpen: true,
+      backdropClickCloses: true,
+      ...(checkSelection ? { textSelectionPreserved: true } : {}),
+    };
+  }
+
+  await cdp.evaluate(`window.__copyboardHarness.capture({
+    id: 'selection-regression', type: 'text',
+    content: 'Select this text without losing the draft.\\nSecond line of the draft.',
+    timestamp: new Date().toISOString()
+  })`);
+  await waitFor(() => cdp.evaluate('Boolean(document.querySelector(".clip-card--text"))'), 'text card');
+  await cdp.evaluate('document.querySelector(".clip-card--text .clip-card__actions button:nth-child(2)").click()');
+  const editor = await checkDialog('.editor-dialog[open]', '#clipboard-entry-editor', true);
+
+  await cdp.evaluate('document.querySelector("button[title=Настройки]").click()');
+  const settings = await checkDialog('.preferences-dialog[open]', '#preferences-title');
+
+  await cdp.evaluate(`window.__copyboardHarness.capture({
+    id: 'preview-regression', type: 'image',
+    content: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',
+    timestamp: new Date().toISOString()
+  })`);
+  await waitFor(() => cdp.evaluate('Boolean(document.querySelector(".clip-card__image"))'), 'image card');
+  await cdp.evaluate('document.querySelector(".clip-card__image").click()');
+  const image = await checkDialog('.image-preview-overlay', '.image-preview-overlay__content');
+
+  await navigate(cdp, `${baseUrl}?surface=quick-access-editor`, '#root');
+  await cdp.evaluate(`window.__copyboardHarness.setEditorItem({
+    id: 'favorite-selection', label: 'Selection', content: 'Select this template text.\\nKeep the form open.'
+  }, true)`);
+  const favorite = await checkDialog('.frequent-modal-overlay', '.frequent-modal textarea', true);
+  return { editor, settings, image, favorite };
+}
+
+async function imageEditorScenario(cdp, baseUrl, artifactDir) {
+  await setViewport(cdp, 1040, 780);
+  await navigate(cdp, baseUrl, '.app');
+  await waitFor(() => cdp.evaluate('document.querySelector(".boot-spinner") === null'), 'history load');
+  const original = await cdp.evaluate(`(() => {
+    const canvas = document.createElement('canvas');
+    canvas.width = 1200; canvas.height = 800;
+    const ctx = canvas.getContext('2d');
+    ctx.fillStyle = '#e5edf7'; ctx.fillRect(0, 0, 1200, 800);
+    ctx.fillStyle = '#087fb9'; ctx.fillRect(80, 80, 480, 640);
+    ctx.fillStyle = '#10213a'; ctx.font = '48px sans-serif'; ctx.fillText('CopyBoard', 620, 390);
+    const content = canvas.toDataURL('image/png');
+    window.__copyboardHarness.capture({ id: 'image-editor-test', type: 'image', content, preview: '', timestamp: new Date().toISOString() });
+    return content;
+  })()`);
+  const row = 'window.__copyboardHarness.state.history.find(row => row.id === "image-editor-test")';
+  const canvas = 'document.querySelector(".image-editor__canvas")';
+  const button = (label) => `document.querySelector('.image-editor button[aria-label="${label}"]')`;
+  async function click(label) {
+    await waitFor(() => cdp.evaluate(`Boolean(${button(label)} && !${button(label)}.disabled)`), label);
+    await cdp.evaluate(`${button(label)}.click()`);
+  }
+  async function loaded() {
+    await waitFor(() => cdp.evaluate(`Boolean(${canvas} && ${canvas}.width && ${button('Кисть')} && !${button('Кисть')}.disabled && document.querySelector('.image-editor').getAttribute('aria-busy') === 'false')`), 'editor ready');
+    // Decode/render effects run before the next browser frame.
+    await cdp.evaluate('new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))');
+  }
+  async function open() {
+    await waitFor(() => cdp.evaluate('Boolean(document.querySelector(".clip-card__image"))'), 'image card');
+    await cdp.evaluate('document.querySelector(".clip-card__image").click()');
+    await loaded();
+  }
+  async function close() {
+    await cdp.evaluate('document.querySelector(".image-preview-overlay__close").click()');
+    await waitFor(() => cdp.evaluate('!document.querySelector(".image-preview-overlay")'), 'editor close');
+  }
+  async function drag(start, end) {
+    const rect = await cdp.evaluate(`(() => { const r = ${canvas}.getBoundingClientRect(); return { x: r.x, y: r.y, width: r.width, height: r.height }; })()`);
+    const point = (p) => ({ x: rect.x + rect.width * p[0], y: rect.y + rect.height * p[1] });
+    await cdp.send('Input.dispatchMouseEvent', { type: 'mousePressed', ...point(start), button: 'left', buttons: 1, clickCount: 1 });
+    for (let step = 1; step <= 5; step += 1) {
+      const part = [start[0] + (end[0] - start[0]) * step / 5, start[1] + (end[1] - start[1]) * step / 5];
+      await cdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', ...point(part), button: 'left', buttons: 1 });
+    }
+    await cdp.send('Input.dispatchMouseEvent', { type: 'mouseReleased', ...point(end), button: 'left', buttons: 0, clickCount: 1 });
+    await loaded();
+  }
+  await open();
+  const centered = await cdp.evaluate(`(() => {
+    const button = document.querySelector('.image-preview-overlay__close').getBoundingClientRect();
+    const icon = document.querySelector('.image-preview-overlay__close svg').getBoundingClientRect();
+    return Math.abs(button.x + button.width / 2 - icon.x - icon.width / 2) < 0.5 && Math.abs(button.y + button.height / 2 - icon.y - icon.height / 2) < 0.5;
+  })()`);
+  assert(centered, 'Close icon is not centered');
+  assert(await cdp.evaluate(`${button('Назад')}.disabled && ${button('Вперёд')}.disabled && ${button('Восстановить оригинал')}.disabled`), 'Initial history buttons must be disabled');
+  await click('Толщина: 16 пикс.');
+  await drag([0.15, 0.35], [0.7, 0.65]);
+  const drawn = await cdp.evaluate(`${row}.content`);
+  assert(drawn !== original, 'Drawing did not change the stored image');
+  assert(await cdp.evaluate(`${row}.originalContent`) === original, 'Drawing overwrote the original');
+  const redPixel = await cdp.evaluate(`Array.from(${canvas}.getContext('2d').getImageData(180, 280, 1, 1).data)`);
+  assert(redPixel[0] > 220 && redPixel[1] < 100, `Scaled drawing missed expected image pixel: ${redPixel}`);
+  await click('Назад'); await loaded();
+  assert(await cdp.evaluate(`${row}.content`) === original, 'Undo did not restore the previous image');
+  await click('Вперёд'); await loaded();
+  assert(await cdp.evaluate(`${row}.content`) === drawn, 'Redo did not restore drawing');
+  await click('Обрезать');
+  await drag([0.8, 0.8], [0.2, 0.2]);
+  await click('Применить обрезку'); await loaded();
+  const dimensions = await cdp.evaluate(`({ width: ${canvas}.width, height: ${canvas}.height })`);
+  assert(Math.abs(dimensions.width - 720) <= 2 && Math.abs(dimensions.height - 480) <= 2, `Crop dimensions are wrong: ${JSON.stringify(dimensions)}`);
+  await click('Повернуть на 90°'); await loaded();
+  assert(await cdp.evaluate(`${canvas}.width`) === dimensions.height, 'Rotation did not swap image dimensions');
+  await click('Отразить по горизонтали'); await loaded();
+  await click('Назад'); await loaded();
+  await click('Кисть');
+  await click('Синий');
+  await drag([0.3, 0.2], [0.6, 0.7]);
+  assert(await cdp.evaluate(`${button('Вперёд')}.disabled`), 'New drawing retained an invalid redo branch');
+  await screenshot(cdp, path.join(artifactDir, 'image-editor-light.png'));
+  const persisted = await cdp.evaluate(`JSON.stringify(${row})`);
+  await close();
+  await open();
+  assert(await cdp.evaluate(`!${button('Восстановить оригинал')}.disabled`), 'Reopening lost the original');
+  await close();
+  // A fresh renderer receives the persisted row, including the independent original.
+  await navigate(cdp, baseUrl, '.app');
+  await waitFor(() => cdp.evaluate('document.querySelector(".boot-spinner") === null'), 'restarted renderer');
+  await cdp.evaluate(`window.__copyboardHarness.capture(${persisted})`);
+  await open();
+  await click('Восстановить оригинал'); await loaded();
+  assert(await cdp.evaluate(`${row}.content`) === original, 'Restore after renderer restart did not recover the original bytes');
+  await click('Назад'); await loaded();
+  const beforeFailure = await cdp.evaluate(`${row}.content`);
+  await cdp.evaluate('window.__copyboardHarness.state.failImageSave = true');
+  await click('Повернуть на 90°'); await loaded();
+  assert(await cdp.evaluate(`${row}.content`) === beforeFailure, 'Save failure changed persisted content');
+  assert(await cdp.evaluate('Boolean(document.querySelector(".image-editor__status.is-error"))'), 'Save failure is not visible');
+  await cdp.evaluate('window.__copyboardHarness.state.failImageSave = false; document.documentElement.dataset.theme = "dark"');
+  await screenshot(cdp, path.join(artifactDir, 'image-editor-dark.png'));
+  await setViewport(cdp, 460, 620);
+  const fits = await cdp.evaluate(`(() => { const r = document.querySelector('.image-editor').getBoundingClientRect(); const c = ${canvas}.getBoundingClientRect(); return r.left >= 0 && r.right <= innerWidth && c.bottom <= innerHeight; })()`);
+  assert(fits, 'Image editor overflows a small window');
+  await screenshot(cdp, path.join(artifactDir, 'image-editor-small.png'));
+  await close();
+  // A favorite created from an edited history image must carry the same original.
+  await cdp.evaluate('document.querySelector(".clip-card--image .clip-card__actions button:nth-child(2)").click()');
+  await waitFor(() => cdp.evaluate('window.__copyboardHarness.state.favorites.some(item => item.id !== "favorite-short")'), 'add image favorite');
+  const favorite = await cdp.evaluate('window.__copyboardHarness.state.favorites.find(item => item.id !== "favorite-short")');
+  assert(favorite?.originalContent === original, 'Adding an edited image to favorites lost its original');
+  await setViewport(cdp, 1040, 780);
+  await navigate(cdp, `${baseUrl}?surface=quick-access-editor`, '#root');
+  await cdp.evaluate(`window.__copyboardHarness.setFavorites([${JSON.stringify(favorite)}]); window.__copyboardHarness.setEditorItem(${JSON.stringify(favorite)}, true)`);
+  await waitFor(() => cdp.evaluate('Boolean(document.querySelector(".frequent-modal__image-preview"))'), 'favorite image editor');
+  await cdp.evaluate('document.querySelector(".frequent-modal__image-preview").click()');
+  await loaded();
+  await click('Восстановить оригинал'); await loaded();
+  assert(await cdp.evaluate('window.__copyboardHarness.state.favorites[0].content') === original, 'Favorite restore did not recover the original');
+  await click('Повернуть на 90°'); await loaded();
+  assert(await cdp.evaluate('window.__copyboardHarness.state.favorites[0].originalContent') === original, 'Favorite edit overwrote original');
+  await close();
+  await cdp.evaluate('document.querySelector(".frequent-modal button[type=submit]").click()');
+  await waitFor(() => cdp.evaluate('!document.querySelector(".frequent-modal")'), 'favorite save');
+  assert(await cdp.evaluate('window.__copyboardHarness.state.favorites[0].content') !== original, 'Saving favorite metadata discarded image edits');
+  return { drawing: true, scaledCrop: true, rotation: true, mirroring: true, undoRedo: true, restoreAfterRestart: true, saveFailure: true, favoriteOriginal: true, centeredClose: true, smallWindow: true };
+}
+
 async function run() {
   const vitePort = await freePort();
   const debugPort = await freePort();
@@ -960,9 +1184,16 @@ async function run() {
     await cdp.send('Runtime.enable');
     await cdp.send('Page.addScriptToEvaluateOnNewDocument', { source: mockSource });
 
-    const history = await mainHistoryScenario(cdp, baseUrl, artifactDir);
-    const drawer = await drawerScenario(cdp, baseUrl, artifactDir);
-    const result = { ok: true, history, drawer, artifactDir };
+    const scenarios = process.argv.includes('--image-editor')
+      ? { imageEditor: await imageEditorScenario(cdp, baseUrl, artifactDir) }
+      : process.argv.includes('--modal-dismissal')
+      ? { modals: await modalDismissalScenario(cdp, baseUrl) }
+      : {
+        history: await mainHistoryScenario(cdp, baseUrl, artifactDir),
+        drawer: await drawerScenario(cdp, baseUrl, artifactDir),
+        modals: await modalDismissalScenario(cdp, baseUrl),
+      };
+    const result = { ok: true, ...scenarios, artifactDir };
     await writeFile(path.join(artifactDir, 'result.json'), JSON.stringify(result, null, 2));
     process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
   } finally {

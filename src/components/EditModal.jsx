@@ -1,12 +1,14 @@
 import { useEffect, useRef, useState } from 'react';
 import { useLanguage } from '../utils/i18n';
 import { useEscapeKey } from '../hooks/useEscapeKey';
+import { useBackdropDismiss } from '../hooks/useBackdropDismiss';
 import '../scss/EditModal.scss';
 
 const EditModal = ({ item, onSave, onCancel }) => {
   const { t } = useLanguage();
   const dialogRef = useRef(null);
   const [draft, setDraft] = useState(item.content);
+  const backdropHandlers = useBackdropDismiss(onCancel);
 
   useEscapeKey(Boolean(item), onCancel);
 
@@ -38,9 +40,7 @@ const EditModal = ({ item, onSave, onCancel }) => {
       className="editor-dialog"
       aria-labelledby="editor-dialog-title"
       onCancel={handleCancel}
-      onClick={(event) => {
-        if (event.target === event.currentTarget) onCancel();
-      }}
+      {...backdropHandlers}
     >
       <form className="editor-dialog__surface" onSubmit={submit}>
         <header className="editor-dialog__header">

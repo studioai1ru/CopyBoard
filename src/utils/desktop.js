@@ -107,6 +107,7 @@ const api = {
   },
   history: {
     load: () => invokeNative('history_load'),
+    updateImage: (id, content) => invokeNative('history_update_image', { id, content }),
     save: (items) => invokeNative('history_save', { items }),
     saveDebounced: (items) => invokeNative('history_save', { items }),
     clear: () => invokeNative('history_clear'),

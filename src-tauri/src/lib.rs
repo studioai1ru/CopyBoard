@@ -31,6 +31,51 @@ use tauri::{
 use tauri_plugin_autostart::ManagerExt as AutostartExt;
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
 
+mod window_geometry;
+use window_geometry::{should_hide_on_tray_click, WindowGeometry};
+
+#[cfg(test)]
+mod image_edit_tests {
+    use super::*;
+
+    #[test]
+    fn image_edit_original_survives_repeated_saves_and_disk_reload() {
+        let root = std::env::temp_dir().join(format!("copyboard-image-edit-{}-{}", std::process::id(), Utc::now().timestamp_nanos_opt().unwrap()));
+        let original = image_to_data_url(&ImageData { width: 2, height: 1, bytes: Cow::Owned(vec![255, 0, 0, 255, 0, 0, 255, 255]) }).unwrap();
+        let edited = image_to_data_url(&ImageData { width: 1, height: 1, bytes: Cow::Owned(vec![0, 255, 0, 255]) }).unwrap();
+        let mut item = json!({ "id": "image-edit-test", "type": "image", "content": original, "preview": "" });
+        replace_history_image_content(&mut item, edited.clone()).unwrap();
+        let serialized = serialize_history_item(&item, &root);
+        assert_eq!(serialized["content"], "");
+        let disk = root.join("history.json");
+        save_json(&disk, &serialized).unwrap();
+        let mut reloaded = load_json(&disk, json!({}));
+        hydrate_history_item(&mut reloaded, &root);
+        assert_eq!(reloaded["content"], edited);
+        assert_eq!(reloaded["originalContent"], original);
+        replace_history_image_content(&mut reloaded, original.clone()).unwrap();
+        let serialized = serialize_history_item(&reloaded, &root);
+        save_json(&disk, &serialized).unwrap();
+        let mut restored = load_json(&disk, json!({}));
+        hydrate_history_item(&mut restored, &root);
+        assert_eq!(restored["content"], original);
+        assert_eq!(restored["originalContent"], original);
+        assert_eq!(data_url_to_image(restored["content"].as_str().unwrap()).unwrap().1, 2);
+        fs::remove_file(root.join("image-edit-test.txt")).unwrap();
+        fs::remove_file(disk).unwrap();
+        fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
+    fn image_edit_rejects_non_images_without_changing_them() {
+        let mut item = json!({ "id": "text", "type": "text", "content": "Keep this" });
+        let before = item.clone();
+        assert!(replace_history_image_content(&mut item, "data:image/png;base64,new".into()).is_err());
+        assert_eq!(item, before);
+        assert!(data_url_to_image("data:image/png;base64,broken").is_err());
+    }
+}
+
 const APP_NAME: &str = "CopyBoard";
 const HISTORY_FILE: &str = "clipboard-history.json";
 const IMAGES_DIR: &str = "clipboard-images";
@@ -70,6 +115,7 @@ struct RuntimeState {
     clipboard: ClipboardRuntime,
     quitting: AtomicBool,
     initial_hidden: AtomicBool,
+    main_window_geometry: Mutex<WindowGeometry>,
     quick_access_animation: Arc<AtomicU64>,
     quick_access_width: AtomicU64,
     quick_access_height: AtomicU64,
@@ -894,16 +940,55 @@ fn emit_forced_capture<R: Runtime>(app: &AppHandle<R>, content: &str, kind: &str
     record_and_emit_capture(app, kind, content.to_string(), true);
 }
 
-fn reveal_window<R: Runtime>(app: &AppHandle<R>, focus_search: bool) {
-    let Some(window) = app.get_webview_window("main") else {
+fn main_window_recovery_size<R: Runtime>(app: &AppHandle<R>) -> Option<(f64, f64)> {
+    let window = app.get_webview_window(MAIN_WINDOW_LABEL)?;
+    let state = app.try_state::<RuntimeState>()?;
+    let minimized = window.is_minimized().ok()?;
+    let maximized = window.is_maximized().ok()?;
+    let size = window.inner_size().ok()?;
+    let scale = window.scale_factor().ok()?;
+    let mut geometry = state.main_window_geometry.lock().ok()?;
+    geometry.observe(size.width, size.height, scale, minimized, maximized)
+}
+
+fn repair_main_window_size<R: Runtime>(app: &AppHandle<R>) {
+    let Some((width, height)) = main_window_recovery_size(app) else {
         return;
     };
-    let _ = window.unminimize();
-    let _ = window.show();
-    let _ = window.set_focus();
-    if focus_search {
-        let _ = app.emit("copyboard:ui.focusSearch", ());
+    if let Some(window) = app.get_webview_window(MAIN_WINDOW_LABEL) {
+        let _ = window.set_size(Size::Logical(tauri::LogicalSize::new(width, height)));
+        let _ = window.center();
     }
+}
+
+fn reveal_main_window<R: Runtime>(app: &AppHandle<R>, focus_search: bool, near_cursor: bool) {
+    let handle = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        let Some(window) = handle.get_webview_window(MAIN_WINDOW_LABEL) else {
+            return;
+        };
+        // Restore before reading or moving the window: Windows reports iconic
+        // bounds while minimized, which must not become its restored geometry.
+        let _ = window.show();
+        if window.is_minimized().unwrap_or(false) {
+            let _ = window.unminimize();
+        }
+        repair_main_window_size(&handle);
+        if near_cursor
+            && !window.is_minimized().unwrap_or(true)
+            && !window.is_maximized().unwrap_or(false)
+        {
+            position_main_window_near_cursor(&handle, &window);
+        }
+        let _ = window.set_focus();
+        if focus_search {
+            let _ = handle.emit("copyboard:ui.focusSearch", ());
+        }
+    });
+}
+
+fn reveal_window<R: Runtime>(app: &AppHandle<R>, focus_search: bool) {
+    reveal_main_window(app, focus_search, false);
 }
 
 fn reveal_drawer_near_cursor<R: Runtime>(app: &AppHandle<R>) {
@@ -922,9 +1007,10 @@ fn reveal_drawer_near_cursor<R: Runtime>(app: &AppHandle<R>) {
 }
 
 fn reveal_near_cursor<R: Runtime>(app: &AppHandle<R>) {
-    let Some(window) = app.get_webview_window("main") else {
-        return;
-    };
+    reveal_main_window(app, true, true);
+}
+
+fn position_main_window_near_cursor<R: Runtime>(app: &AppHandle<R>, window: &WebviewWindow<R>) {
     if let (Ok(cursor), Ok(size)) = (app.cursor_position(), window.outer_size()) {
         if let Ok(Some(monitor)) = app.monitor_from_point(cursor.x, cursor.y) {
             let monitor_position = monitor.position();
@@ -941,7 +1027,6 @@ fn reveal_near_cursor<R: Runtime>(app: &AppHandle<R>) {
             )));
         }
     }
-    reveal_window(app, true);
 }
 
 fn close_application<R: Runtime>(app: &AppHandle<R>, state: &RuntimeState) {
@@ -1127,7 +1212,11 @@ fn rebuild_tray<R: Runtime>(app: &AppHandle<R>) -> Result<(), String> {
             ) {
                 let app = tray.app_handle();
                 if let Some(window) = app.get_webview_window("main") {
-                    if window.is_visible().unwrap_or(false) {
+                    if should_hide_on_tray_click(
+                        window.is_visible().unwrap_or(false),
+                        window.is_minimized().unwrap_or(false),
+                        main_window_recovery_size(app).is_none(),
+                    ) {
                         let _ = window.hide();
                     } else {
                         reveal_window(app, false);
@@ -1925,6 +2014,45 @@ fn history_save(
     Ok(true)
 }
 
+fn replace_history_image_content(item: &mut Value, content: String) -> Result<(), String> {
+    if item.get("type").and_then(Value::as_str) != Some("image") {
+        return Err("Entry is not an image".to_string());
+    }
+    if item
+        .get("originalContent")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .is_none()
+    {
+        item["originalContent"] = item["content"].clone();
+    }
+    item["content"] = Value::String(content);
+    item["preview"] = Value::String(String::new());
+    Ok(())
+}
+
+#[tauri::command]
+fn history_update_image(
+    app: AppHandle,
+    state: State<'_, RuntimeState>,
+    id: String,
+    content: String,
+) -> Result<Value, String> {
+    data_url_to_image(&content)?;
+    // Update only the selected row under the capture lock; keep concurrent captures.
+    let _guard = state.history_io.lock().map_err(|error| error.to_string())?;
+    let mut items = history_load_unlocked(&state);
+    let item = items
+        .iter_mut()
+        .find(|row| row.get("id").and_then(Value::as_str) == Some(id.as_str()))
+        .ok_or_else(|| "Image was not found".to_string())?;
+    replace_history_image_content(item, content)?;
+    let updated = item.clone();
+    history_save_unlocked(&state, &items)?;
+    notify_history_changed(&app, false);
+    Ok(updated)
+}
+
 #[tauri::command]
 fn history_clear(app: AppHandle, state: State<'_, RuntimeState>) -> Result<bool, String> {
     let _guard = state.history_io.lock().ok();
@@ -2068,6 +2196,20 @@ pub fn run() {
         )
         .setup(|app| {
             let data_dir = app.path().app_data_dir()?;
+            let main_window_config = app
+                .config()
+                .app
+                .windows
+                .iter()
+                .find(|window| window.label == MAIN_WINDOW_LABEL)
+                .expect("Main window configuration is missing");
+            let main_window_geometry = WindowGeometry::new(
+                (main_window_config.width, main_window_config.height),
+                (
+                    main_window_config.min_width.unwrap_or(0.0),
+                    main_window_config.min_height.unwrap_or(0.0),
+                ),
+            );
             let settings = load_settings_file(&data_dir);
             let launch_hidden = !cfg!(debug_assertions)
                 && (std::env::args().any(|argument| argument == "--hidden")
@@ -2081,6 +2223,7 @@ pub fn run() {
                 clipboard: ClipboardRuntime::default(),
                 quitting: AtomicBool::new(false),
                 initial_hidden: AtomicBool::new(launch_hidden),
+                main_window_geometry: Mutex::new(main_window_geometry),
                 quick_access_animation: Arc::new(AtomicU64::new(0)),
                 quick_access_width: AtomicU64::new(QUICK_ACCESS_DEFAULT_WIDTH),
                 quick_access_height: AtomicU64::new(QUICK_ACCESS_DEFAULT_HEIGHT),
@@ -2164,6 +2307,7 @@ pub fn run() {
             settings_get_hotkeys,
             history_load,
             history_save,
+            history_update_image,
             history_clear,
             favorites_load,
             favorites_add,
@@ -2212,11 +2356,20 @@ pub fn run() {
                     }
                 }
                 WindowEvent::Resized(_) => {
+                    // Remember normal sizes, but never save minimized/maximized
+                    // geometry or force a deliberately minimized window open.
+                    let _ = main_window_recovery_size(window.app_handle());
                     if let Ok(maximized) = window.is_maximized() {
                         let _ = window
                             .app_handle()
                             .emit("copyboard:window.maximized", maximized);
                     }
+                }
+                WindowEvent::Focused(true) => {
+                    // Also recover when restored from the taskbar rather than the tray.
+                    let app = window.app_handle().clone();
+                    let handle = app.clone();
+                    let _ = app.run_on_main_thread(move || repair_main_window_size(&handle));
                 }
                 WindowEvent::ThemeChanged(theme) => {
                     synchronize_window_themes(window.app_handle(), theme, true);

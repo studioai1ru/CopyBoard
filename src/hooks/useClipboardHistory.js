@@ -144,6 +144,21 @@ export function useClipboardHistory({ maxItems, autoDelete, settingsLoaded = tru
     );
   }, [persistItems]);
 
+  const handleSaveImage = useCallback(async (id, content) => {
+    const current = historyRef.current.find((row) => row.id === id);
+    if (!current || current.type !== 'image') return false;
+    const api = desktop();
+    const updated = api?.history?.updateImage
+      ? await api.history.updateImage(id, content)
+      : { ...current, content, preview: '', originalContent: current.originalContent || current.content };
+    const next = historyRef.current.map((row) => row.id === id ? updated : row);
+    if (!api?.history?.updateImage) localStorage.setItem('clipboardHistory', JSON.stringify(next));
+    localRevisionRef.current += 1;
+    historyRef.current = next;
+    setClipboardHistory(next);
+    return true;
+  }, []);
+
   useEffect(() => {
     if (!settingsLoaded) return undefined;
     let alive = true;
@@ -239,5 +254,6 @@ export function useClipboardHistory({ maxItems, autoDelete, settingsLoaded = tru
     deleteItem,
     copyToClipboard,
     handleSaveEdit,
+    handleSaveImage,
   };
 }

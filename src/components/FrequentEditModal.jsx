@@ -5,6 +5,7 @@ import ImagePreviewModal from './ImagePreviewModal';
 import FavoriteTypeIcon from './FavoriteTypeIcon';
 import CustomFavoriteIconForm from './CustomFavoriteIconForm';
 import { useEscapeKey } from '../hooks/useEscapeKey';
+import { useBackdropDismiss } from '../hooks/useBackdropDismiss';
 import {
   createDefaultCustomFavoriteIcon,
   normalizeCustomFavoriteIcon,
@@ -27,6 +28,7 @@ const FrequentEditModal = ({ item, onSave, onClose }) => {
   const [customizerOpen, setCustomizerOpen] = useState(false);
   const [customIcon, setCustomIcon] = useState(null);
   const pickerRef = useRef(null);
+  const backdropHandlers = useBackdropDismiss(onClose);
 
   useEffect(() => {
     if (!item) return;
@@ -74,7 +76,7 @@ const FrequentEditModal = ({ item, onSave, onClose }) => {
   if (!item) return null;
 
   const isImage = item.content?.startsWith('data:image/');
-  const bodyForIcon = isImage ? item.content : content;
+  const bodyForIcon = content;
   const iconChoices = selectableFavoriteIcons(bodyForIcon);
   const iconTitle = icon === 'custom' && customIcon
     ? customIcon.name
@@ -85,7 +87,7 @@ const FrequentEditModal = ({ item, onSave, onClose }) => {
     const ok = await onSave(
       item.id,
       label,
-      isImage ? item.content : content,
+      content,
       icon,
       displayMode,
       customIcon,
@@ -95,7 +97,7 @@ const FrequentEditModal = ({ item, onSave, onClose }) => {
 
   return (
     <>
-      <div className="frequent-modal-overlay" onClick={onClose}>
+      <div className="frequent-modal-overlay" {...backdropHandlers}>
         <div
           className={`frequent-modal frequent-modal--edit ${isImage ? 'frequent-modal--image' : ''}`}
           onClick={(event) => event.stopPropagation()}
@@ -141,7 +143,7 @@ const FrequentEditModal = ({ item, onSave, onClose }) => {
                         title={t('item.openImage')}
                         aria-label={t('item.openImage')}
                       >
-                        <img src={item.content} alt={t('item.image')} />
+                        <img src={content} alt={t('item.image')} />
                         <span className="frequent-modal__image-hint">{t('frequent.openFullscreen')}</span>
                       </button>
                     </div>
@@ -280,7 +282,12 @@ const FrequentEditModal = ({ item, onSave, onClose }) => {
       </div>
 
       {previewOpen && (
-        <ImagePreviewModal src={item.content} onClose={() => setPreviewOpen(false)} />
+        <ImagePreviewModal src={content} originalSrc={item.originalContent || item.content}
+          onSave={async (next) => {
+            const ok = await onSave(item.id, item.label || '', next, item.icon, item.displayMode, item.customIcon);
+            if (ok) setContent(next);
+            return ok;
+          }} onClose={() => setPreviewOpen(false)} />
       )}
     </>
   );

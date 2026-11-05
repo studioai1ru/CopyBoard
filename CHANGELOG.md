@@ -6,8 +6,15 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+
+- Image editing with preset drawing colors and line widths, cropping, rotation, mirroring, undo and redo, and automatic saving; the original image remains available to restore after restarting the app.
+
 ### Fixed
 
+- The image viewer's close icon is now centered within its button.
+- Dialogs stay open when a text selection or drag starts inside and ends outside; clicking the backdrop still closes them.
+- The main window now recovers its last usable size when opened and restores reliably from the tray after being minimized.
 - The templates drawer shortcut now opens the panel at the cursor immediately, instead of only after another settings change.
 
 ## [1.0.24] - 2026-09-01

@@ -50,7 +50,7 @@ export function useFrequentItems() {
     if (api?.favorites?.save) await api.favorites.save(nextItems);
   }, []);
 
-  const addItem = useCallback(async (label, content, icon, displayMode = 'icon-text') => {
+  const addItem = useCallback(async (label, content, icon, displayMode = 'icon-text', originalContent = null) => {
     const trimmed = favoriteContentKey(content);
     if (!trimmed) return false;
     if (items.some((row) => favoriteContentKey(row.content) === trimmed)) return false;
@@ -63,6 +63,7 @@ export function useFrequentItems() {
       displayMode: normalizeFavoriteDisplayMode(displayMode),
       createdAt: new Date().toISOString(),
     };
+    if (trimmed.startsWith('data:image/') && originalContent) item.originalContent = originalContent;
     const api = desktop();
     if (api?.favorites?.add) {
       const saved = await api.favorites.add(item);
@@ -78,7 +79,7 @@ export function useFrequentItems() {
   const addFromClipboardItem = useCallback(
     async (clipboardItem) => {
       if (!clipboardItem?.content) return false;
-      return addItem('', clipboardItem.content, detectFavoriteIcon(clipboardItem.content));
+      return addItem('', clipboardItem.content, detectFavoriteIcon(clipboardItem.content), 'icon-text', clipboardItem.originalContent);
     },
     [addItem],
   );
@@ -98,7 +99,7 @@ export function useFrequentItems() {
       await persist(items.filter((row) => favoriteContentKey(row.content) !== key));
       return false;
     }
-    return addItem('', clipboardItem.content, detectFavoriteIcon(clipboardItem.content));
+    return addItem('', clipboardItem.content, detectFavoriteIcon(clipboardItem.content), 'icon-text', clipboardItem.originalContent);
   }, [addItem, items, persist]);
 
   const updateItem = useCallback(async (
@@ -124,6 +125,9 @@ export function useFrequentItems() {
       displayMode: normalizeFavoriteDisplayMode(displayMode),
       updatedAt: new Date().toISOString(),
     };
+    if (current.content.startsWith('data:image/') && trimmed.startsWith('data:image/') && current.content !== trimmed) {
+      updated.originalContent = current.originalContent || current.content;
+    }
     if (normalizedIcon === 'custom') updated.customIcon = normalizedCustomIcon;
     else delete updated.customIcon;
     const api = desktop();

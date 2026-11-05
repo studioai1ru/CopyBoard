@@ -103,6 +103,7 @@ function App() {
     deleteItem,
     copyToClipboard,
     handleSaveEdit,
+    handleSaveImage,
   } = useClipboardHistory({ maxItems, autoDelete, settingsLoaded });
 
   const {
@@ -215,6 +216,7 @@ function App() {
               onDelete={deleteItem}
               onCopy={copyToClipboard}
               onEdit={setEditingEntry}
+              onSaveImage={handleSaveImage}
               onAddFavorite={toggleFromClipboardItem}
               favoriteContents={favoriteContents}
               viewMode={viewMode}

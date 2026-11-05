@@ -147,6 +147,18 @@ export const en = {
     daysAgo: '{{count}} d ago',
   },
 
+  imageEditor: {
+    tools: 'Image tools', color: 'Drawing color', width: 'Line width',
+    lineWidth: 'Width: {{size}} px', draw: 'Brush', crop: 'Crop',
+    rotate: 'Rotate 90°', flip: 'Flip horizontally',
+    applyCrop: 'Apply crop', cancelCrop: 'Cancel crop',
+    undo: 'Undo', redo: 'Redo', restore: 'Restore original', history: 'Edit history',
+    autoSave: 'Changes are saved automatically', saving: 'Saving…',
+    cropHint: 'Select an area and press ✓',
+    loadError: 'Could not open the image.', saveError: 'Could not save changes. Please try again.',
+    colors: { red: 'Red', amber: 'Yellow', green: 'Green', blue: 'Blue', black: 'Black', white: 'White' },
+  },
+
   empty: {
     title: 'No history yet',
     titleSearch: 'No matches',

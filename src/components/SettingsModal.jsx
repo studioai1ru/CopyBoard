@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { useLanguage } from '../utils/i18n';
 import { useEscapeKey } from '../hooks/useEscapeKey';
+import { useBackdropDismiss } from '../hooks/useBackdropDismiss';
 import { desktop } from '../utils/desktop';
 import ShortcutField from './ShortcutField';
 import '../scss/SettingsModal.scss';
@@ -95,6 +96,7 @@ const SettingsModal = ({
   };
 
   useEscapeKey(open, requestClose);
+  const backdropHandlers = useBackdropDismiss(requestClose);
 
   const armConfirmation = (kind) => {
     const isClear = kind === 'clear';
@@ -137,9 +139,7 @@ const SettingsModal = ({
         event.preventDefault();
         requestClose();
       }}
-      onClick={(event) => {
-        if (event.target === event.currentTarget) requestClose();
-      }}
+      {...backdropHandlers}
     >
       <div className="preferences-dialog__surface">
         <header className="preferences-dialog__header">

@@ -12,6 +12,7 @@ const ClipboardItem = ({
   onDelete,
   onCopy,
   onEdit,
+  onSaveImage,
   onAddFavorite,
   isFavorite = false,
   viewMode,
@@ -143,7 +144,8 @@ const ClipboardItem = ({
         </button>
       </footer>
 
-      {previewOpen && <ImagePreviewModal src={item.content} onClose={() => setPreviewOpen(false)} />}
+      {previewOpen && <ImagePreviewModal src={item.content} originalSrc={item.originalContent}
+        onSave={(content) => onSaveImage(item.id, content)} onClose={() => setPreviewOpen(false)} />}
     </article>
   );
 };
