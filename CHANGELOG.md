@@ -6,6 +6,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [1.0.26] - 2026-12-01
+
 ### Changed
 
 - Image edits are saved once when the editor closes, with undo and redo available while editing.
