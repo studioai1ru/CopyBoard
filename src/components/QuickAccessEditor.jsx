@@ -28,7 +28,7 @@ function QuickAccessEditor() {
         desktop()?.quickAccess?.getEditorItem?.(),
         refreshItems(),
       ]);
-      if (active) setEditingItem(item || null);
+      if (active) setEditingItem((current) => current?.id === item?.id ? current : item || null);
     };
     const offItem = desktop()?.quickAccess?.onEditorItemChange?.((item) => {
       refreshItems().finally(() => {

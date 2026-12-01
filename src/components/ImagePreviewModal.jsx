@@ -7,13 +7,48 @@ import { useEscapeKey } from '../hooks/useEscapeKey';
 import { useBackdropDismiss } from '../hooks/useBackdropDismiss';
 import '../scss/ImagePreviewModal.scss';
 
+function readImageDataUrl(blob) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(reader.result);
+    reader.onerror = () => reject(reader.error);
+    reader.readAsDataURL(blob);
+  });
+}
+
 const ImagePreviewModal = ({ src, originalSrc, onSave, onClose }) => {
   const { t } = useLanguage();
   const [busy, setBusy] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [saveFailed, setSaveFailed] = useState(false);
   const busyRef = useRef(false);
+  const draftRef = useRef(src);
   const overlayRef = useRef(null);
   const open = Boolean(src);
-  const close = () => { if (!busyRef.current) onClose(); };
+  const updateBusy = (value) => {
+    busyRef.current = value;
+    setBusy(value);
+  };
+  const close = async () => {
+    if (busyRef.current) return;
+    const draft = draftRef.current;
+    if (onSave && draft !== src) {
+      updateBusy(true);
+      setSaving(true);
+      setSaveFailed(false);
+      try {
+        const content = draft instanceof Blob ? await readImageDataUrl(draft) : draft;
+        if (await onSave(content) === false) throw new Error('Image save rejected');
+      } catch (error) {
+        console.error('Image save failed:', error);
+        setSaveFailed(true);
+        setSaving(false);
+        updateBusy(false);
+        return;
+      }
+    }
+    onClose();
+  };
   const backdropHandlers = useBackdropDismiss(close);
 
   useEscapeKey(Boolean(src), close);
@@ -57,7 +92,7 @@ const ImagePreviewModal = ({ src, originalSrc, onSave, onClose }) => {
         className="image-preview-overlay__close"
         onClick={close}
         disabled={busy}
-        aria-label={t('settings.cancel')}
+        aria-label={t('imageEditor.close')}
       >
         <FiX aria-hidden="true" />
       </button>
@@ -66,8 +101,9 @@ const ImagePreviewModal = ({ src, originalSrc, onSave, onClose }) => {
         onClick={(event) => event.stopPropagation()}
       >
         {onSave ? (
-          <ImageEditor src={src} originalSrc={originalSrc || src} onSave={onSave}
-            onBusyChange={(value) => { busyRef.current = value; setBusy(value); }} />
+          <ImageEditor src={src} originalSrc={originalSrc || src} saving={saving} saveFailed={saveFailed}
+            onDraftChange={(next) => { draftRef.current = next; setSaveFailed(false); }}
+            onBusyChange={updateBusy} />
         ) : <img src={src} alt={t('item.image')} />}
       </div>
     </div>,

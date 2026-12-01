@@ -6,6 +6,15 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Changed
+
+- Image edits are saved once when the editor closes, with undo and redo available while editing.
+- Copying new items updates the clipboard history without reloading unchanged images, reducing memory spikes with large histories.
+
+### Fixed
+
+- Clicking the tray icon brings CopyBoard to the front when it is behind another window and hides it when it is already active.
+
 ## [1.0.25] - 2026-11-05
 
 ### Added

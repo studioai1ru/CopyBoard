@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::{
     borrow::Cow,
-    collections::hash_map::DefaultHasher,
+    collections::{hash_map::DefaultHasher, HashMap, HashSet},
     fs,
     hash::{Hash, Hasher},
     io::Cursor,
@@ -368,22 +368,11 @@ fn serialize_history_item(item: &Value, image_root: &Path) -> Value {
     serialized
 }
 
-fn history_items_from_disk(state: &RuntimeState, hydrate: bool) -> Vec<Value> {
-    let mut items = load_json(&history_path(state), json!([]))
-        .as_array()
-        .cloned()
-        .unwrap_or_default();
-    if hydrate {
-        let image_root = images_dir(state);
-        for item in &mut items {
-            hydrate_history_item(item, &image_root);
-        }
+fn history_items_from_disk(state: &RuntimeState) -> Vec<Value> {
+    match load_json(&history_path(state), json!([])) {
+        Value::Array(items) => items,
+        _ => Vec::new(),
     }
-    items
-}
-
-fn history_load_unlocked(state: &RuntimeState) -> Vec<Value> {
-    history_items_from_disk(state, true)
 }
 
 fn history_save_unlocked(state: &RuntimeState, items: &[Value]) -> Result<(), String> {
@@ -393,16 +382,6 @@ fn history_save_unlocked(state: &RuntimeState, items: &[Value]) -> Result<(), St
         .map(|item| serialize_history_item(item, &image_root))
         .collect::<Vec<_>>();
     save_json(&history_path(state), &Value::Array(serialized))
-}
-
-fn history_load_inner(state: &RuntimeState) -> Vec<Value> {
-    let _guard = state.history_io.lock().ok();
-    history_load_unlocked(state)
-}
-
-fn history_save_inner(state: &RuntimeState, items: &[Value]) -> Result<(), String> {
-    let _guard = state.history_io.lock().ok();
-    history_save_unlocked(state, items)
 }
 
 fn retention_window_ms(mode: &str) -> i64 {
@@ -566,7 +545,7 @@ fn persist_clipboard_capture<R: Runtime>(
 
     let cutoff = Utc::now().timestamp_millis() - retention_ms;
     let _history_guard = state.history_io.lock().ok();
-    let mut items = history_items_from_disk(&state, false);
+    let mut items = history_items_from_disk(&state);
     items.retain(|item| {
         if item.get("content").and_then(Value::as_str) == Some(capture.content.as_str()) {
             return false;
@@ -616,10 +595,8 @@ fn record_and_emit_capture<R: Runtime>(
 }
 
 fn notify_history_changed<R: Runtime>(app: &AppHandle<R>, force: bool) {
-    // The system watcher runs outside the WebView thread. Dispatch a tiny DOM
-    // signal directly into the main WebView after the disk write completes;
-    // the renderer then reloads authoritative native history. This avoids both
-    // polling and unreliable cross-thread delivery through the JS event plugin.
+    // Wake the main WebView after the disk write. It requests any entries it
+    // doesn't have yet and the current order, without polling or large scripts.
     if let Some(window) = app.get_webview_window(MAIN_WINDOW_LABEL) {
         let script = format!(
             "window.dispatchEvent(new CustomEvent('copyboard:history.changed.native', {{ detail: {{ force: {} }} }}));",
@@ -961,34 +938,61 @@ fn repair_main_window_size<R: Runtime>(app: &AppHandle<R>) {
     }
 }
 
-fn reveal_main_window<R: Runtime>(app: &AppHandle<R>, focus_search: bool, near_cursor: bool) {
+enum MainWindowReveal {
+    Regular,
+    NearCursor,
+    TrayClick,
+}
+
+fn reveal_main_window<R: Runtime>(app: &AppHandle<R>, mode: MainWindowReveal) {
     let handle = app.clone();
     let _ = app.run_on_main_thread(move || {
         let Some(window) = handle.get_webview_window(MAIN_WINDOW_LABEL) else {
             return;
         };
+        let minimized = window.is_minimized().unwrap_or(false);
+        let from_tray = matches!(mode, MainWindowReveal::TrayClick);
+        if from_tray
+            && should_hide_on_tray_click(
+                window.is_visible().unwrap_or(false),
+                minimized,
+                main_window_recovery_size(&handle).is_none(),
+                window.is_focused().unwrap_or(false),
+            )
+        {
+            let _ = window.hide();
+            return;
+        }
         // Restore before reading or moving the window: Windows reports iconic
         // bounds while minimized, which must not become its restored geometry.
         let _ = window.show();
-        if window.is_minimized().unwrap_or(false) {
+        if minimized {
             let _ = window.unminimize();
         }
         repair_main_window_size(&handle);
+        let near_cursor = matches!(mode, MainWindowReveal::NearCursor);
         if near_cursor
             && !window.is_minimized().unwrap_or(true)
             && !window.is_maximized().unwrap_or(false)
         {
             position_main_window_near_cursor(&handle, &window);
         }
+        if from_tray {
+            // Raise even when the OS declines to give the window keyboard focus.
+            let _ = window.set_always_on_top(true);
+        }
         let _ = window.set_focus();
-        if focus_search {
+        if from_tray {
+            let _ = window.set_always_on_top(false);
+        }
+        if near_cursor {
             let _ = handle.emit("copyboard:ui.focusSearch", ());
         }
     });
 }
 
-fn reveal_window<R: Runtime>(app: &AppHandle<R>, focus_search: bool) {
-    reveal_main_window(app, focus_search, false);
+fn reveal_window<R: Runtime>(app: &AppHandle<R>) {
+    reveal_main_window(app, MainWindowReveal::Regular);
 }
 
 fn reveal_drawer_near_cursor<R: Runtime>(app: &AppHandle<R>) {
@@ -1007,7 +1011,7 @@ fn reveal_drawer_near_cursor<R: Runtime>(app: &AppHandle<R>) {
 }
 
 fn reveal_near_cursor<R: Runtime>(app: &AppHandle<R>) {
-    reveal_main_window(app, true, true);
+    reveal_main_window(app, MainWindowReveal::NearCursor);
 }
 
 fn position_main_window_near_cursor<R: Runtime>(app: &AppHandle<R>, window: &WebviewWindow<R>) {
@@ -1150,9 +1154,9 @@ fn rebuild_tray<R: Runtime>(app: &AppHandle<R>) -> Result<(), String> {
         .on_menu_event(|app, event| {
             let id = event.id().as_ref();
             match id {
-                "open" => reveal_window(app, false),
+                "open" => reveal_window(app),
                 "settings" => {
-                    reveal_window(app, false);
+                    reveal_window(app);
                     let _ = app.emit("copyboard:ui.openSettings", ());
                 }
                 "quit" => {
@@ -1210,18 +1214,7 @@ fn rebuild_tray<R: Runtime>(app: &AppHandle<R>) -> Result<(), String> {
                     ..
                 }
             ) {
-                let app = tray.app_handle();
-                if let Some(window) = app.get_webview_window("main") {
-                    if should_hide_on_tray_click(
-                        window.is_visible().unwrap_or(false),
-                        window.is_minimized().unwrap_or(false),
-                        main_window_recovery_size(app).is_none(),
-                    ) {
-                        let _ = window.hide();
-                    } else {
-                        reveal_window(app, false);
-                    }
-                }
+                reveal_main_window(tray.app_handle(), MainWindowReveal::TrayClick);
             }
         })
         .build(app)
@@ -1353,7 +1346,7 @@ fn window_is_maximized(window: WebviewWindow) -> Result<bool, String> {
 
 #[tauri::command]
 fn window_show(app: AppHandle) -> bool {
-    reveal_window(&app, false);
+    reveal_window(&app);
     true
 }
 
@@ -1998,18 +1991,92 @@ fn settings_get_hotkeys(state: State<'_, RuntimeState>) -> HotkeysSnapshot {
     }
 }
 
-#[tauri::command]
-fn history_load(state: State<'_, RuntimeState>) -> Vec<Value> {
-    history_load_inner(&state)
+#[derive(Serialize)]
+struct HistoryChanges {
+    order: Vec<String>,
+    entries: Vec<Value>,
 }
 
 #[tauri::command]
-fn history_save(
+fn history_sync(
+    state: State<'_, RuntimeState>,
+    known: HashMap<String, u64>,
+) -> Result<HistoryChanges, String> {
+    let _guard = state.history_io.lock().map_err(|error| error.to_string())?;
+    let root = images_dir(&state);
+    let mut changes = HistoryChanges {
+        order: Vec::new(),
+        entries: Vec::new(),
+    };
+    for mut item in history_items_from_disk(&state) {
+        let Some(id) = item.get("id").and_then(Value::as_str) else {
+            continue;
+        };
+        let revision = item.get("contentRevision").and_then(Value::as_u64).unwrap_or(0);
+        let needs_content = known.get(id) != Some(&revision);
+        changes.order.push(id.to_owned());
+        if needs_content {
+            hydrate_history_item(&mut item, &root);
+            changes.entries.push(item);
+        }
+    }
+    Ok(changes)
+}
+
+#[tauri::command]
+fn history_remove(
     app: AppHandle,
     state: State<'_, RuntimeState>,
-    items: Vec<Value>,
+    ids: HashSet<String>,
 ) -> Result<bool, String> {
-    history_save_inner(&state, &items)?;
+    let _guard = state.history_io.lock().map_err(|error| error.to_string())?;
+    let mut items = history_items_from_disk(&state);
+    let previous_len = items.len();
+    items.retain(|item| {
+        !item.get("id")
+            .and_then(Value::as_str)
+            .is_some_and(|id| ids.contains(id))
+    });
+    if items.len() == previous_len {
+        return Ok(false);
+    }
+    history_save_unlocked(&state, &items)?;
+    notify_history_changed(&app, false);
+    Ok(true)
+}
+
+fn update_history_entry(
+    state: &RuntimeState,
+    id: &str,
+    update: impl FnOnce(&mut Value) -> Result<(), String>,
+) -> Result<(), String> {
+    let _guard = state.history_io.lock().map_err(|error| error.to_string())?;
+    let mut items = history_items_from_disk(state);
+    let item = items
+        .iter_mut()
+        .find(|row| row.get("id").and_then(Value::as_str) == Some(id))
+        .ok_or_else(|| "Entry was not found".to_string())?;
+    let revision = item.get("contentRevision").and_then(Value::as_u64).unwrap_or(0);
+    update(item)?;
+    item["contentRevision"] = json!(revision + 1);
+    history_save_unlocked(state, &items)
+}
+
+#[tauri::command]
+fn history_update_text(
+    app: AppHandle,
+    state: State<'_, RuntimeState>,
+    id: String,
+    content: String,
+    kind: String,
+    preview: String,
+) -> Result<bool, String> {
+    update_history_entry(&state, &id, |item| {
+        item["content"] = Value::String(content);
+        item["type"] = Value::String(kind);
+        item["preview"] = Value::String(preview);
+        Ok(())
+    })?;
     notify_history_changed(&app, false);
     Ok(true)
 }
@@ -2037,20 +2104,14 @@ fn history_update_image(
     state: State<'_, RuntimeState>,
     id: String,
     content: String,
-) -> Result<Value, String> {
+) -> Result<bool, String> {
     data_url_to_image(&content)?;
-    // Update only the selected row under the capture lock; keep concurrent captures.
-    let _guard = state.history_io.lock().map_err(|error| error.to_string())?;
-    let mut items = history_load_unlocked(&state);
-    let item = items
-        .iter_mut()
-        .find(|row| row.get("id").and_then(Value::as_str) == Some(id.as_str()))
-        .ok_or_else(|| "Image was not found".to_string())?;
-    replace_history_image_content(item, content)?;
-    let updated = item.clone();
-    history_save_unlocked(&state, &items)?;
+    update_history_entry(&state, &id, |item| {
+        hydrate_history_item(item, &images_dir(&state));
+        replace_history_image_content(item, content)
+    })?;
     notify_history_changed(&app, false);
-    Ok(updated)
+    Ok(true)
 }
 
 #[tauri::command]
@@ -2185,7 +2246,7 @@ pub fn run() {
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
             if !args.iter().any(|argument| argument == "--hidden") {
-                reveal_window(app, false);
+                reveal_window(app);
             }
         }))
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
@@ -2305,8 +2366,9 @@ pub fn run() {
             settings_get_auto_start_status,
             settings_set_hotkeys,
             settings_get_hotkeys,
-            history_load,
-            history_save,
+            history_sync,
+            history_remove,
+            history_update_text,
             history_update_image,
             history_clear,
             favorites_load,

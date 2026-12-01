@@ -5,7 +5,7 @@ import {
 import { useLanguage } from '../utils/i18n';
 import { appendImageEdit, cropBounds, DRAWING_COLORS, imagePoint } from '../utils/imageEditing';
 
-const ImageEditor = ({ src, originalSrc = src, onSave, onBusyChange }) => {
+const ImageEditor = ({ src, originalSrc = src, onDraftChange, onBusyChange, saving, saveFailed }) => {
   const { t } = useLanguage();
   const canvasRef = useRef(null);
   const gestureRef = useRef(null);
@@ -16,7 +16,7 @@ const ImageEditor = ({ src, originalSrc = src, onSave, onBusyChange }) => {
   const [width, setWidth] = useState(4);
   const [selection, setSelection] = useState(null);
   const [ready, setReady] = useState(false);
-  const [saving, setSaving] = useState(false);
+  const [encoding, setEncoding] = useState(false);
   const [error, setError] = useState('');
   const [reload, setReload] = useState(0);
   const current = edits.history[edits.index];
@@ -24,17 +24,27 @@ const ImageEditor = ({ src, originalSrc = src, onSave, onBusyChange }) => {
   useEffect(() => {
     let active = true;
     setReady(false);
-    const image = new Image();
-    image.onload = () => {
-      if (!active) return;
-      const canvas = canvasRef.current;
-      canvas.width = image.naturalWidth;
-      canvas.height = image.naturalHeight;
-      canvas.getContext('2d').drawImage(image, 0, 0);
-      setReady(true);
+    const draw = (image, width, height) => {
+      if (active) {
+        const canvas = canvasRef.current;
+        canvas.width = width;
+        canvas.height = height;
+        canvas.getContext('2d').drawImage(image, 0, 0);
+        setReady(true);
+      }
     };
-    image.onerror = () => { if (active) setError(t('imageEditor.loadError')); };
-    image.src = current;
+    const loadFailed = () => { if (active) setError(t('imageEditor.loadError')); };
+    if (current instanceof Blob) {
+      createImageBitmap(current).then((bitmap) => {
+        try { draw(bitmap, bitmap.width, bitmap.height); }
+        finally { bitmap.close(); }
+      }).catch(loadFailed);
+    } else {
+      const image = new Image();
+      image.onload = () => draw(image, image.naturalWidth, image.naturalHeight);
+      image.onerror = loadFailed;
+      image.src = current;
+    }
     return () => { active = false; };
   }, [current, reload, t]);
 
@@ -43,29 +53,36 @@ const ImageEditor = ({ src, originalSrc = src, onSave, onBusyChange }) => {
     onBusyChange(value);
   };
 
-  const commit = async (next, nextIndex = null) => {
-    if (saving || !next || next === current) return;
-    setBusy(true);
-    setSaving(true);
+  const commit = (next, nextIndex = null) => {
+    if (!next || next === current) return;
     setError('');
+    setReady(false);
+    setEdits((previous) => nextIndex === null
+      ? appendImageEdit(previous.history, previous.index, next)
+      : { ...previous, index: nextIndex });
+    setSelection(null);
+    onDraftChange(next);
+  };
+
+  const captureEdit = async (canvas) => {
+    setBusy(true);
+    setEncoding(true);
     try {
-      if (await onSave(next) === false) throw new Error('Image save rejected');
-      setEdits((previous) => nextIndex === null
-        ? appendImageEdit(previous.history, previous.index, next)
-        : { ...previous, index: nextIndex });
-      setSelection(null);
+      const snapshot = await new Promise((resolve) => canvas.toBlob(resolve));
+      if (!snapshot) throw new Error('Image encoding failed');
+      commit(snapshot);
     } catch (cause) {
-      console.error('Image save failed:', cause);
-      setError(t('imageEditor.saveError'));
+      console.error('Image encoding failed:', cause);
+      setError(t('imageEditor.editError'));
       setReload((value) => value + 1);
     } finally {
-      setSaving(false);
+      setEncoding(false);
       setBusy(false);
     }
   };
 
   const start = (event) => {
-    if (event.button !== 0 || !event.isPrimary || !ready || busyRef.current) return;
+    if (event.button !== 0 || !event.isPrimary || !ready || saving || busyRef.current) return;
     const canvas = canvasRef.current;
     canvas.setPointerCapture(event.pointerId);
     const point = imagePoint(event, canvas);
@@ -110,17 +127,19 @@ const ImageEditor = ({ src, originalSrc = src, onSave, onBusyChange }) => {
     if (canvasRef.current.hasPointerCapture(event.pointerId)) {
       canvasRef.current.releasePointerCapture(event.pointerId);
     }
-    setBusy(false);
     if (cancelled) {
       setSelection(null);
       setReload((value) => value + 1);
+      setBusy(false);
     } else if (tool === 'draw') {
-      commit(canvasRef.current.toDataURL('image/png'));
+      captureEdit(canvasRef.current);
+    } else {
+      setBusy(false);
     }
   };
 
   const transform = (kind) => {
-    if (!ready || busyRef.current) return;
+    if (!ready || saving || busyRef.current) return;
     const source = canvasRef.current;
     const output = document.createElement('canvas');
     output.width = kind === 'rotate' ? source.height : kind === 'crop' ? selection.width : source.width;
@@ -134,19 +153,20 @@ const ImageEditor = ({ src, originalSrc = src, onSave, onBusyChange }) => {
       else { ctx.translate(output.width, 0); ctx.scale(-1, 1); }
       ctx.drawImage(source, 0, 0);
     }
-    commit(output.toDataURL('image/png'));
+    captureEdit(output);
   };
 
+  const statusError = error || (saveFailed ? t('imageEditor.saveError') : '');
   const action = (name, icon, onClick, disabled = false, pressed) => (
     <button type="button" className="image-editor__button" title={t(`imageEditor.${name}`)}
       aria-label={t(`imageEditor.${name}`)} aria-pressed={pressed}
-      disabled={disabled || saving || !ready} onClick={onClick}>
+      disabled={disabled || saving || encoding || !ready} onClick={onClick}>
       {icon}
     </button>
   );
 
   return (
-    <div className="image-editor" aria-busy={saving}>
+    <div className="image-editor" aria-busy={saving || encoding}>
       <aside className="image-editor__tools" aria-label={t('imageEditor.tools')}>
         <div className="image-editor__drawing">
           <div className="image-editor__colors" role="group" aria-label={t('imageEditor.color')}>
@@ -201,8 +221,8 @@ const ImageEditor = ({ src, originalSrc = src, onSave, onBusyChange }) => {
           {action('redo', <FiCornerUpRight />, () => commit(edits.history[edits.index + 1], edits.index + 1), edits.index === edits.history.length - 1)}
           {action('restore', <FiRefreshCcw />, () => commit(originalSrc), current === originalSrc)}
         </div>
-        <p className={`image-editor__status ${error ? 'is-error' : ''}`} role={error ? 'alert' : 'status'}>
-          {error || (saving ? t('imageEditor.saving') : tool === 'crop' ? t('imageEditor.cropHint') : t('imageEditor.autoSave'))}
+        <p className={`image-editor__status ${statusError ? 'is-error' : ''}`} role={statusError ? 'alert' : 'status'}>
+          {statusError || (saving ? t('imageEditor.saving') : tool === 'crop' ? t('imageEditor.cropHint') : t('imageEditor.saveOnClose'))}
         </p>
       </div>
     </div>

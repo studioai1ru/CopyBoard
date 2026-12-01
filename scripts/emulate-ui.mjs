@@ -170,6 +170,7 @@ const mockSource = String.raw`
   const removeListener = (channel, id) => {
     setListeners(channel, (listeners.get(channel) || []).filter((value) => value !== id));
   };
+  const notifyHistoryChanged = () => window.dispatchEvent(new CustomEvent('copyboard:history.changed.native'));
 
   globalThis.isTauri = true;
   window.__TAURI_EVENT_PLUGIN_INTERNALS__ = { unregisterListener: removeListener };
@@ -242,12 +243,24 @@ const mockSource = String.raw`
             drawer: 'Ctrl+Backquote',
             clearAll: 'Ctrl+Shift+Delete',
           };
-        case 'history_load':
-          return copy(state.history);
-        case 'history_save':
-          state.history = copy(args.items || []);
-          queueMicrotask(() => emit('copyboard:history.changed', null));
+        case 'history_sync': {
+          const order = state.history.map((row) => row.id);
+          const entries = state.history.filter((row) => args.known[row.id] !== (row.contentRevision ?? 0));
+          state.calls.at(-1).returnedIds = entries.map((row) => row.id);
+          if (state.releaseHistorySync) await new Promise((resolve) => { state.releaseHistorySync = resolve; });
+          return { order, entries: copy(entries) };
+        }
+        case 'history_remove':
+          state.history = state.history.filter((row) => !args.ids.includes(row.id));
+          notifyHistoryChanged();
           return true;
+        case 'history_update_text': {
+          const item = state.history.find((row) => row.id === args.id);
+          if (!item) throw new Error('Entry was not found');
+          Object.assign(item, { content: args.content, type: args.kind, preview: args.preview, contentRevision: (item.contentRevision ?? 0) + 1 });
+          notifyHistoryChanged();
+          return true;
+        }
         case 'history_update_image': {
           if (state.failImageSave) throw new Error('Simulated disk failure');
           const item = state.history.find((row) => row.id === args.id);
@@ -255,11 +268,13 @@ const mockSource = String.raw`
           item.originalContent ||= item.content;
           item.content = args.content;
           item.preview = '';
-          return copy(item);
+          item.contentRevision = (item.contentRevision ?? 0) + 1;
+          notifyHistoryChanged();
+          return true;
         }
         case 'history_clear':
           state.history = [];
-          queueMicrotask(() => emit('copyboard:history.changed', null));
+          notifyHistoryChanged();
           return true;
         case 'favorites_load':
           return copy(state.favorites);
@@ -325,11 +340,8 @@ const mockSource = String.raw`
     state,
     emit,
     capture(item) {
-      state.history = [copy(item), ...state.history.filter((row) => row.id !== item.id)];
-      window.dispatchEvent(new CustomEvent(
-        'copyboard:history.changed.native',
-        { detail: { force: false } },
-      ));
+      state.history = [copy(item), ...state.history.filter((row) => row.id !== item.id)].slice(0, state.settings.maxItems);
+      notifyHistoryChanged();
     },
     setFavorites(items) {
       state.favorites = copy(items);
@@ -400,10 +412,10 @@ async function mainHistoryScenario(cdp, baseUrl, artifactDir) {
     'Native empty history resurrected a stale localStorage entry');
 
   const idleLoadCallsBefore = await cdp.evaluate(`window.__copyboardHarness.state.calls
-    .filter((call) => call.command === 'history_load').length`);
+    .filter((call) => call.command === 'history_sync').length`);
   await new Promise((resolve) => setTimeout(resolve, 900));
   const idleLoadCallsAfter = await cdp.evaluate(`window.__copyboardHarness.state.calls
-    .filter((call) => call.command === 'history_load').length`);
+    .filter((call) => call.command === 'history_sync').length`);
   assert(idleLoadCallsAfter === idleLoadCallsBefore,
     `History polling detected while idle: ${idleLoadCallsBefore} -> ${idleLoadCallsAfter}`);
 
@@ -421,8 +433,8 @@ async function mainHistoryScenario(cdp, baseUrl, artifactDir) {
   );
   const refreshMs = Date.now() - captureStarted;
   const loadCalls = await cdp.evaluate(`window.__copyboardHarness.state.calls
-    .filter((call) => call.command === 'history_load').length`);
-  assert(loadCalls >= 2, 'History change event did not reload native history');
+    .filter((call) => call.command === 'history_sync').length`);
+  assert(idleLoadCallsBefore === 1 && loadCalls === 2, 'Expected one startup sync and one capture sync');
 
   await cdp.evaluate(`window.__copyboardHarness.capture({
     id: 'capture-leading-space',
@@ -435,6 +447,9 @@ async function mainHistoryScenario(cdp, baseUrl, artifactDir) {
     () => cdp.evaluate('document.querySelectorAll(".clip-card").length === 2'),
     'leading-whitespace history item',
   );
+  const returnedIds = await cdp.evaluate(`window.__copyboardHarness.state.calls
+    .filter((call) => call.command === 'history_sync').at(-1).returnedIds`);
+  assert(returnedIds.join() === 'capture-leading-space', 'The text capture reloaded an unchanged image');
   await cdp.evaluate(`document.querySelector('.clip-card--text .clip-card__actions button[aria-pressed]').click()`);
   await waitFor(
     () => cdp.evaluate('document.querySelector(".clip-card--text .clip-card__actions button[aria-pressed=true]") !== null'),
@@ -478,6 +493,66 @@ async function mainHistoryScenario(cdp, baseUrl, artifactDir) {
     fileCopy,
     screenshot: imagePath,
   };
+}
+
+async function historyChangesScenario(cdp, baseUrl) {
+  const { identifier } = await cdp.send('Page.addScriptToEvaluateOnNewDocument', {
+    source: `(() => {
+      const { state } = window.__copyboardHarness;
+      state.settings.maxItems = 500;
+      const png = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
+      state.history = Array.from({ length: 500 }, (_, index) => ({
+        id: 'seed-' + index, type: index < 132 ? 'image' : 'text',
+        content: index < 132 ? png + '#' + index : 'Seed text ' + index,
+        preview: '', timestamp: new Date(Date.now() - index * 1000).toISOString(),
+      }));
+      window.captureTestText = (index) => window.__copyboardHarness.capture({
+        id: 'text-' + index, type: 'text', content: 'Live text ' + index,
+        preview: 'Live text ' + index, timestamp: new Date().toISOString(),
+      });
+    })()`,
+  });
+  try {
+    await navigate(cdp, baseUrl, '.app');
+    await waitFor(() => cdp.evaluate('document.querySelectorAll(".clip-card").length === 500'), '500 history records');
+    const syncCalls = 'window.__copyboardHarness.state.calls.filter(call => call.command === "history_sync")';
+    assert(await cdp.evaluate(`${syncCalls}.length === 1 && ${syncCalls}[0].returnedIds.length === 500`), 'Initial history should load once');
+    for (let index = 0; index < 12; index += 1) {
+      await cdp.evaluate(`window.captureTestText(${index})`);
+      await waitFor(() => cdp.evaluate(`document.querySelector('.clip-card__text')?.textContent === 'Live text ${index}'`), `updated history ${index}`);
+    }
+    const result = await cdp.evaluate(`({
+      changedIds: ${syncCalls}.slice(1).map(call => call.returnedIds),
+      cards: document.querySelectorAll('.clip-card').length,
+      images: document.querySelectorAll('.clip-card--image').length,
+      evictedPresent: [...document.querySelectorAll('.clip-card__text')].some(row => row.textContent === 'Seed text 499'),
+    })`);
+    assert(result.changedIds.length === 12 && result.changedIds.every((ids, index) => ids.join() === 'text-' + index), 'A capture requested unchanged rows');
+    assert(result.cards === 500 && result.images === 132 && !result.evictedPresent, 'History lost images or retained evicted records');
+
+    await cdp.evaluate('window.__copyboardHarness.state.releaseHistorySync = true; window.captureTestText(12)');
+    await waitFor(() => cdp.evaluate('typeof window.__copyboardHarness.state.releaseHistorySync === "function"'), 'capture sync in flight');
+    await cdp.evaluate(`(async () => {
+      window.captureTestText(13);
+      await window.__TAURI_INTERNALS__.invoke('history_update_text', { id: 'text-11', content: 'Edited text', kind: 'text', preview: 'Edited text' });
+      await window.__TAURI_INTERNALS__.invoke('history_remove', { ids: ['text-10'] });
+      const state = window.__copyboardHarness.state;
+      const release = state.releaseHistorySync;
+      state.releaseHistorySync = null;
+      release();
+    })()`);
+    await waitFor(() => cdp.evaluate(`(() => {
+      const texts = [...document.querySelectorAll('.clip-card__text')].map(row => row.textContent);
+      return texts[0] === 'Live text 13' && texts.includes('Live text 12') && texts.includes('Edited text') && !texts.includes('Live text 10');
+    })()`), 'concurrent capture, edit and delete');
+    assert(await cdp.evaluate(`${syncCalls}.at(-1).returnedIds.join() === 'text-13,text-11'`), 'Concurrent sync did not limit the response to changed rows');
+
+    await cdp.evaluate('window.__TAURI_INTERNALS__.invoke("history_clear")');
+    await waitFor(() => cdp.evaluate('document.querySelectorAll(".clip-card").length === 0'), 'history clear');
+    return { ...result, concurrentChanges: true, clear: true };
+  } finally {
+    await cdp.send('Page.removeScriptToEvaluateOnNewDocument', { identifier });
+  }
 }
 
 async function drawerScenario(cdp, baseUrl, artifactDir) {
@@ -1033,6 +1108,7 @@ async function imageEditorScenario(cdp, baseUrl, artifactDir) {
     return content;
   })()`);
   const row = 'window.__copyboardHarness.state.history.find(row => row.id === "image-editor-test")';
+  const saveCount = 'window.__copyboardHarness.state.calls.filter(call => call.command === "history_update_image").length';
   const canvas = 'document.querySelector(".image-editor__canvas")';
   const button = (label) => `document.querySelector('.image-editor button[aria-label="${label}"]')`;
   async function click(label) {
@@ -1074,15 +1150,13 @@ async function imageEditorScenario(cdp, baseUrl, artifactDir) {
   assert(await cdp.evaluate(`${button('Назад')}.disabled && ${button('Вперёд')}.disabled && ${button('Восстановить оригинал')}.disabled`), 'Initial history buttons must be disabled');
   await click('Толщина: 16 пикс.');
   await drag([0.15, 0.35], [0.7, 0.65]);
-  const drawn = await cdp.evaluate(`${row}.content`);
-  assert(drawn !== original, 'Drawing did not change the stored image');
-  assert(await cdp.evaluate(`${row}.originalContent`) === original, 'Drawing overwrote the original');
-  const redPixel = await cdp.evaluate(`Array.from(${canvas}.getContext('2d').getImageData(180, 280, 1, 1).data)`);
+  const pixel = `Array.from(${canvas}.getContext('2d').getImageData(180, 280, 1, 1).data)`;
+  const redPixel = await cdp.evaluate(pixel);
   assert(redPixel[0] > 220 && redPixel[1] < 100, `Scaled drawing missed expected image pixel: ${redPixel}`);
   await click('Назад'); await loaded();
-  assert(await cdp.evaluate(`${row}.content`) === original, 'Undo did not restore the previous image');
+  assert((await cdp.evaluate(pixel))[2] > 150, 'Undo did not restore the previous image');
   await click('Вперёд'); await loaded();
-  assert(await cdp.evaluate(`${row}.content`) === drawn, 'Redo did not restore drawing');
+  assert(JSON.stringify(await cdp.evaluate(pixel)) === JSON.stringify(redPixel), 'Redo did not restore drawing');
   await click('Обрезать');
   await drag([0.8, 0.8], [0.2, 0.2]);
   await click('Применить обрезку'); await loaded();
@@ -1097,24 +1171,33 @@ async function imageEditorScenario(cdp, baseUrl, artifactDir) {
   await drag([0.3, 0.2], [0.6, 0.7]);
   assert(await cdp.evaluate(`${button('Вперёд')}.disabled`), 'New drawing retained an invalid redo branch');
   await screenshot(cdp, path.join(artifactDir, 'image-editor-light.png'));
-  const persisted = await cdp.evaluate(`JSON.stringify(${row})`);
+  assert(await cdp.evaluate(`${row}.content`) === original && await cdp.evaluate(saveCount) === 0, 'Edits were saved before close');
   await close();
+  const persisted = await cdp.evaluate(`JSON.stringify(${row})`);
+  assert(await cdp.evaluate(saveCount) === 1, 'Close must save all edits once');
+  assert(await cdp.evaluate(`${row}.content`) !== original, 'Close did not persist the edits');
+  assert(await cdp.evaluate(`${row}.originalContent`) === original, 'Saving overwrote the original');
   await open();
   assert(await cdp.evaluate(`!${button('Восстановить оригинал')}.disabled`), 'Reopening lost the original');
   await close();
+  assert(await cdp.evaluate(saveCount) === 1, 'Closing an unchanged editor saved again');
   // A fresh renderer receives the persisted row, including the independent original.
   await navigate(cdp, baseUrl, '.app');
   await waitFor(() => cdp.evaluate('document.querySelector(".boot-spinner") === null'), 'restarted renderer');
   await cdp.evaluate(`window.__copyboardHarness.capture(${persisted})`);
   await open();
   await click('Восстановить оригинал'); await loaded();
+  await cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 });
+  await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 });
+  await waitFor(() => cdp.evaluate('!document.querySelector(".image-preview-overlay")'), 'editor close via Escape');
   assert(await cdp.evaluate(`${row}.content`) === original, 'Restore after renderer restart did not recover the original bytes');
-  await click('Назад'); await loaded();
+  await open();
   const beforeFailure = await cdp.evaluate(`${row}.content`);
   await cdp.evaluate('window.__copyboardHarness.state.failImageSave = true');
   await click('Повернуть на 90°'); await loaded();
+  await cdp.evaluate('document.querySelector(".image-preview-overlay__close").click()');
+  await waitFor(() => cdp.evaluate('Boolean(document.querySelector(".image-editor__status.is-error"))'), 'failed close keeps the editor open');
   assert(await cdp.evaluate(`${row}.content`) === beforeFailure, 'Save failure changed persisted content');
-  assert(await cdp.evaluate('Boolean(document.querySelector(".image-editor__status.is-error"))'), 'Save failure is not visible');
   await cdp.evaluate('window.__copyboardHarness.state.failImageSave = false; document.documentElement.dataset.theme = "dark"');
   await screenshot(cdp, path.join(artifactDir, 'image-editor-dark.png'));
   await setViewport(cdp, 460, 620);
@@ -1122,6 +1205,7 @@ async function imageEditorScenario(cdp, baseUrl, artifactDir) {
   assert(fits, 'Image editor overflows a small window');
   await screenshot(cdp, path.join(artifactDir, 'image-editor-small.png'));
   await close();
+  assert(await cdp.evaluate(`${row}.content`) !== beforeFailure, 'Retry did not save the draft');
   // A favorite created from an edited history image must carry the same original.
   await cdp.evaluate('document.querySelector(".clip-card--image .clip-card__actions button:nth-child(2)").click()');
   await waitFor(() => cdp.evaluate('window.__copyboardHarness.state.favorites.some(item => item.id !== "favorite-short")'), 'add image favorite');
@@ -1134,10 +1218,15 @@ async function imageEditorScenario(cdp, baseUrl, artifactDir) {
   await cdp.evaluate('document.querySelector(".frequent-modal__image-preview").click()');
   await loaded();
   await click('Восстановить оригинал'); await loaded();
-  assert(await cdp.evaluate('window.__copyboardHarness.state.favorites[0].content') === original, 'Favorite restore did not recover the original');
-  await click('Повернуть на 90°'); await loaded();
+  assert(await cdp.evaluate('window.__copyboardHarness.state.favorites[0].content') === favorite.content, 'Favorite saved before closing the image editor');
+  await cdp.evaluate('window.dispatchEvent(new Event("focus"))');
+  await loaded();
+  await click('Отразить по горизонтали'); await loaded();
   assert(await cdp.evaluate('window.__copyboardHarness.state.favorites[0].originalContent') === original, 'Favorite edit overwrote original');
-  await close();
+  await cdp.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: 4, y: 4, button: 'left', buttons: 1, clickCount: 1 });
+  await cdp.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: 4, y: 4, button: 'left', buttons: 0, clickCount: 1 });
+  await waitFor(() => cdp.evaluate('!document.querySelector(".image-preview-overlay")'), 'editor close via backdrop');
+  assert(await cdp.evaluate('window.__copyboardHarness.state.favorites[0].content') !== favorite.content, 'Backdrop close did not save the favorite image');
   await cdp.evaluate('document.querySelector(".frequent-modal button[type=submit]").click()');
   await waitFor(() => cdp.evaluate('!document.querySelector(".frequent-modal")'), 'favorite save');
   assert(await cdp.evaluate('window.__copyboardHarness.state.favorites[0].content') !== original, 'Saving favorite metadata discarded image edits');
@@ -1186,6 +1275,8 @@ async function run() {
 
     const scenarios = process.argv.includes('--image-editor')
       ? { imageEditor: await imageEditorScenario(cdp, baseUrl, artifactDir) }
+      : process.argv.includes('--history')
+      ? { history: await mainHistoryScenario(cdp, baseUrl, artifactDir), historyChanges: await historyChangesScenario(cdp, baseUrl) }
       : process.argv.includes('--modal-dismissal')
       ? { modals: await modalDismissalScenario(cdp, baseUrl) }
       : {

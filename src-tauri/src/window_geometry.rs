@@ -38,8 +38,13 @@ impl WindowGeometry {
     }
 }
 
-pub fn should_hide_on_tray_click(visible: bool, minimized: bool, usable_size: bool) -> bool {
-    visible && !minimized && usable_size
+pub fn should_hide_on_tray_click(
+    visible: bool,
+    minimized: bool,
+    usable_size: bool,
+    focused: bool,
+) -> bool {
+    visible && !minimized && usable_size && focused
 }
 
 #[cfg(test)]
@@ -110,10 +115,11 @@ mod tests {
 
     #[test]
     fn tray_restores_hidden_minimized_and_collapsed_windows() {
-        assert!(!should_hide_on_tray_click(false, false, true));
-        assert!(!should_hide_on_tray_click(true, true, false));
-        assert!(!should_hide_on_tray_click(true, true, true));
-        assert!(!should_hide_on_tray_click(true, false, false));
-        assert!(should_hide_on_tray_click(true, false, true));
+        assert!(!should_hide_on_tray_click(false, false, true, true));
+        assert!(!should_hide_on_tray_click(true, true, false, true));
+        assert!(!should_hide_on_tray_click(true, true, true, true));
+        assert!(!should_hide_on_tray_click(true, false, false, true));
+        assert!(!should_hide_on_tray_click(true, false, true, false));
+        assert!(should_hide_on_tray_click(true, false, true, true));
     }
 }

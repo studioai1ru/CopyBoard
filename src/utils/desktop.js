@@ -106,10 +106,10 @@ const api = {
     getHotkeys: () => invokeNative('settings_get_hotkeys'),
   },
   history: {
-    load: () => invokeNative('history_load'),
+    sync: (known) => invokeNative('history_sync', { known }),
     updateImage: (id, content) => invokeNative('history_update_image', { id, content }),
-    save: (items) => invokeNative('history_save', { items }),
-    saveDebounced: (items) => invokeNative('history_save', { items }),
+    updateText: (id, content, kind, preview) => invokeNative('history_update_text', { id, content, kind, preview }),
+    remove: (ids) => invokeNative('history_remove', { ids }),
     clear: () => invokeNative('history_clear'),
     onChanged: (callback, onReady) => (
       subscribeWindow('copyboard:history.changed.native', callback, onReady)
