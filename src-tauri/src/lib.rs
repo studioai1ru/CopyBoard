@@ -8,6 +8,7 @@ use clipboard_rs::{
 use image::{DynamicImage, ImageFormat, RgbaImage};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
 use std::{
     borrow::Cow,
     collections::{hash_map::DefaultHasher, HashMap, HashSet},
@@ -73,6 +74,37 @@ mod image_edit_tests {
         assert!(replace_history_image_content(&mut item, "data:image/png;base64,new".into()).is_err());
         assert_eq!(item, before);
         assert!(data_url_to_image("data:image/png;base64,broken").is_err());
+    }
+
+    #[test]
+    fn history_limit_counts_distinct_entries_even_with_legacy_image_files() {
+        let root = std::env::temp_dir().join(format!(
+            "copyboard-history-limit-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap()
+        ));
+        fs::create_dir(&root).unwrap();
+        let image = "data:image/png;base64,fixture";
+        fs::write(root.join("legacy-first.txt"), image).unwrap();
+        fs::write(root.join("legacy-second.txt"), image).unwrap();
+        let first = json!({ "id": "first", "type": "image", "content": "", "imageFile": "legacy-first" });
+        let second = json!({ "id": "second", "type": "image", "content": "", "imageFile": "legacy-second" });
+        let text = json!({ "id": "text", "type": "text", "content": "Keep the older distinct record" });
+        let mut rows = vec![first, second, text.clone()];
+        limit_unique_history(&mut rows, 2, &root);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["id"], "first");
+        assert_eq!(rows[0]["content"], "");
+        assert_eq!(rows[0]["imageContentSha256"], history_content_digest(image.as_bytes()));
+        assert_eq!(rows[1], text);
+
+        fs::remove_file(root.join("legacy-first.txt")).unwrap();
+        fs::remove_file(root.join("legacy-second.txt")).unwrap();
+        let new = json!({ "id": "new", "type": "image", "content": image });
+        rows.insert(0, new.clone());
+        limit_unique_history(&mut rows, 2, &root);
+        assert_eq!(rows, vec![new, text]);
+        fs::remove_dir(root).unwrap();
     }
 }
 
@@ -361,11 +393,49 @@ fn serialize_history_item(item: &Value, image_root: &Path) -> Value {
         .map(safe_image_name)
         .unwrap_or_else(|| safe_image_name(&content[..content.len().min(256)]));
     let _ = fs::create_dir_all(image_root);
-    if fs::write(image_root.join(format!("{id}.txt")), content).is_ok() {
+    if fs::write(image_root.join(format!("{id}.txt")), &content).is_ok() {
         object.insert("content".into(), Value::String(String::new()));
         object.insert("imageFile".into(), Value::String(id));
+        object.insert(
+            "imageContentSha256".into(),
+            Value::String(history_content_digest(content.as_bytes())),
+        );
     }
     serialized
+}
+
+fn history_content_digest(content: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(content))
+}
+
+fn history_content_key(item: &mut Value, image_root: &Path) -> Option<String> {
+    let content = item.get("content")?.as_str()?;
+    if !content.is_empty() || item.get("type").and_then(Value::as_str) != Some("image") {
+        return Some(history_content_digest(content.as_bytes()));
+    }
+    if let Some(digest) = item.get("imageContentSha256").and_then(Value::as_str) {
+        return Some(digest.to_owned());
+    }
+    let file = item.get("imageFile")?.as_str()?;
+    let content = fs::read(image_root.join(format!("{}.txt", safe_image_name(file)))).ok()?;
+    let digest = history_content_digest(&content);
+    item["imageContentSha256"] = Value::String(digest.clone());
+    Some(digest)
+}
+
+fn limit_unique_history(items: &mut Vec<Value>, max_items: usize, image_root: &Path) {
+    let mut seen = HashSet::new();
+    let mut kept = 0;
+    items.retain_mut(|item| {
+        if kept == max_items {
+            return false;
+        }
+        if history_content_key(item, image_root).is_some_and(|key| !seen.insert(key)) {
+            return false;
+        }
+        kept += 1;
+        true
+    });
 }
 
 fn history_items_from_disk(state: &RuntimeState) -> Vec<Value> {
@@ -547,9 +617,6 @@ fn persist_clipboard_capture<R: Runtime>(
     let _history_guard = state.history_io.lock().ok();
     let mut items = history_items_from_disk(&state);
     items.retain(|item| {
-        if item.get("content").and_then(Value::as_str) == Some(capture.content.as_str()) {
-            return false;
-        }
         if retention_ms == 0 {
             return true;
         }
@@ -571,7 +638,7 @@ fn persist_clipboard_capture<R: Runtime>(
         "timestamp": capture.timestamp,
     });
     items.insert(0, entry);
-    items.truncate(max_items);
+    limit_unique_history(&mut items, max_items, &images_dir(&state));
     history_save_unlocked(&state, &items)
 }
 
