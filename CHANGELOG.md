@@ -6,6 +6,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [1.0.27] - 2026-12-08
+
 ### Fixed
 
 - Duplicate clipboard images no longer count toward the history limit.
